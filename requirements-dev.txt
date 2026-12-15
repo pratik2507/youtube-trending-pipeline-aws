@@ -1,0 +1,7 @@
+pyspark==3.5.*
+pandas>=2.2
+boto3
+moto[s3,ssm]
+cfn-lint
+matplotlib
+pytest

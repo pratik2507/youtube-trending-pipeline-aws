@@ -1,0 +1,68 @@
+{
+  "Comment": "Daily YouTube trending refresh: ingest, clean, aggregate. A failed stage stops the run.",
+  "StartAt": "IngestRegions",
+  "States": {
+    "IngestRegions": {
+      "Type": "Map",
+      "ItemsPath": "$.regions",
+      "ItemSelector": { "region.$": "$$.Map.Item.Value", "date.$": "$$.Execution.StartTime" },
+      "MaxConcurrency": 4,
+      "ItemProcessor": {
+        "ProcessorConfig": { "Mode": "INLINE" },
+        "StartAt": "IngestRegion",
+        "States": {
+          "IngestRegion": {
+            "Type": "Task",
+            "Resource": "${IngestFunctionArn}",
+            "Retry": [
+              {
+                "ErrorEquals": ["RetryableError", "Lambda.ServiceException", "Lambda.TooManyRequestsException", "States.Timeout"],
+                "IntervalSeconds": 10, "BackoffRate": 3, "MaxAttempts": 4, "JitterStrategy": "FULL"
+              }
+            ],
+            "End": true
+          }
+        }
+      },
+      "ResultPath": "$.ingested",
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "NotifyFailure" }],
+      "Next": "BronzeToSilver"
+    },
+    "BronzeToSilver": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": { "JobName": "${SilverJob}" },
+      "Retry": [{ "ErrorEquals": ["Glue.ConcurrentRunsExceededException", "Glue.InternalServiceException"], "IntervalSeconds": 60, "BackoffRate": 2, "MaxAttempts": 3 }],
+      "ResultPath": "$.silver",
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "NotifyFailure" }],
+      "Next": "SilverToGold"
+    },
+    "SilverToGold": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": { "JobName": "${GoldJob}" },
+      "Retry": [{ "ErrorEquals": ["Glue.ConcurrentRunsExceededException", "Glue.InternalServiceException"], "IntervalSeconds": 60, "BackoffRate": 2, "MaxAttempts": 3 }],
+      "ResultPath": "$.gold",
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "NotifyFailure" }],
+      "Next": "UpdateCatalog"
+    },
+    "UpdateCatalog": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:glue:startCrawler",
+      "Parameters": { "Name": "${Crawler}" },
+      "Catch": [
+        { "ErrorEquals": ["Glue.CrawlerRunningException"], "Next": "Done" },
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "NotifyFailure" }
+      ],
+      "Next": "Done"
+    },
+    "Done": { "Type": "Succeed" },
+    "NotifyFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": { "TopicArn": "${AlertTopic}", "Subject": "YouTube pipeline failed", "Message.$": "States.JsonToString($.error)" },
+      "Next": "Failed"
+    },
+    "Failed": { "Type": "Fail", "Error": "PipelineFailed", "Cause": "See the failed state in this execution" }
+  }
+}

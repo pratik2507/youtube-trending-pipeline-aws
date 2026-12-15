@@ -1,0 +1,5 @@
+region,days_covered,trending_slots,videos,channels,median_days_trending,avg_days_trending,median_days_to_trend,median_peak_views
+CA,205,40854,24413,5061,1,1.7,1,287944
+GB,205,38677,3267,1610,10,11.8,2,591053
+IN,205,32259,16304,1421,2,2.0,1,205555
+US,205,40876,6348,2198,6,6.4,2,515855

@@ -1,0 +1,136 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: YouTube trending pipeline (S3, Lambda, Glue, Step Functions)
+
+Parameters:
+  ApiKeyParameter:
+    Type: String
+    Default: /youtube-pipeline/api-key
+    AllowedPattern: ^/.+
+    Description: Name of the SSM SecureString that holds the YouTube Data API key
+  Regions:
+    Type: String
+    Default: IN,US,GB,CA
+  AlertEmail:
+    Type: String
+    Description: Gets an email when a run fails
+
+Resources:
+  Lake:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VersioningConfiguration: { Status: Enabled }
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      LifecycleConfiguration:
+        Rules:
+          - { Id: old-versions, Status: Enabled, NoncurrentVersionExpiration: { NoncurrentDays: 14 } }
+
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../lambda/ingest
+      Handler: handler.handler
+      Runtime: python3.13
+      Timeout: 90
+      MemorySize: 256
+      Environment:
+        Variables: { BUCKET: !Ref Lake, API_KEY_PARAMETER: !Ref ApiKeyParameter }
+      Policies:
+        - Statement:
+            - { Effect: Allow, Action: s3:PutObject, Resource: !Sub "${Lake.Arn}/bronze/*" }
+            - { Effect: Allow, Action: ssm:GetParameter, Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ApiKeyParameter}" }
+
+  GlueRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: glue.amazonaws.com }, Action: sts:AssumeRole }]
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSGlueServiceRole"]
+      Policies:
+        - PolicyName: lake
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: s3:ListBucket, Resource: !GetAtt Lake.Arn }
+              - { Effect: Allow, Action: [s3:GetObject, s3:PutObject, s3:DeleteObject], Resource: !Sub "${Lake.Arn}/*" }
+
+  SilverJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Role: !GetAtt GlueRole.Arn
+      GlueVersion: "5.0"
+      WorkerType: G.1X
+      NumberOfWorkers: 2
+      Timeout: 30
+      Command: { Name: glueetl, PythonVersion: "3", ScriptLocation: !Sub "s3://${Lake}/code/bronze_to_silver.py" }
+      DefaultArguments:
+        --BUCKET: !Ref Lake
+        --REGIONS: !Ref Regions
+        --extra-py-files: !Sub "s3://${Lake}/code/pipeline.zip"
+
+  GoldJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Role: !GetAtt GlueRole.Arn
+      GlueVersion: "5.0"
+      WorkerType: G.1X
+      NumberOfWorkers: 2
+      Timeout: 30
+      Command: { Name: glueetl, PythonVersion: "3", ScriptLocation: !Sub "s3://${Lake}/code/silver_to_gold.py" }
+      DefaultArguments:
+        --BUCKET: !Ref Lake
+        --extra-py-files: !Sub "s3://${Lake}/code/pipeline.zip"
+
+  Catalog:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput: { Name: youtube_trending }
+
+  Crawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Role: !GetAtt GlueRole.Arn
+      DatabaseName: !Ref Catalog
+      Targets:
+        S3Targets: [{ Path: !Sub "s3://${Lake}/silver/" }, { Path: !Sub "s3://${Lake}/gold/" }]
+      Configuration: '{"Version":1.0,"Grouping":{"TableLevelConfiguration":3}}'
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription: [{ Protocol: email, Endpoint: !Ref AlertEmail }]
+
+  Pipeline:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      DefinitionUri: state_machine.asl.json
+      DefinitionSubstitutions:
+        IngestFunctionArn: !GetAtt IngestFunction.Arn
+        SilverJob: !Ref SilverJob
+        GoldJob: !Ref GoldJob
+        Crawler: !Ref Crawler
+        AlertTopic: !Ref AlertTopic
+      Policies:
+        - LambdaInvokePolicy: { FunctionName: !Ref IngestFunction }
+        - SNSPublishMessagePolicy: { TopicName: !GetAtt AlertTopic.TopicName }
+        - Statement:
+            - Effect: Allow
+              Action: [glue:StartJobRun, glue:GetJobRun, glue:GetJobRuns, glue:BatchStopJobRun]
+              Resource:
+                - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/${SilverJob}"
+                - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/${GoldJob}"
+            - { Effect: Allow, Action: glue:StartCrawler, Resource: !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:crawler/${Crawler}" }
+      Events:
+        Daily:
+          Type: Schedule
+          Properties:
+            Schedule: cron(30 1 * * ? *)      # 07:00 in India
+            Input: '{"regions": ["IN", "US", "GB", "CA"]}'
+
+Outputs:
+  LakeBucket: { Value: !Ref Lake }
+  StateMachineArn: { Value: !Ref Pipeline }
